@@ -3,7 +3,8 @@ name: remote-vm-config
 description: >-
   Set up a freshly created remote VM for development work: virtiofs or NFS
   shared directory access with host UID matching, passwordless sudo
-  bootstrap, tmux with mouse support, X11 tools, SSH key-based login for
+  bootstrap, tmux with terminal-friendly copy/paste, X11 tools, SSH
+  key-based login for
   root and a non-root user, sshd X11 forwarding and password
   authentication, home directory permissions, swap disabling, git +
   git-review configuration, and a colored PS1 prompt for the non-root
@@ -34,7 +35,7 @@ Checklist:
 - [ ] 0. Passwordless sudo bootstrapped (all later steps need it)
 - [ ] 1. Shared directory mounted and accessible (ask user: virtiofs or
       NFS; for NFS also the server IP and exported directory)
-- [ ] 2. tmux installed with mouse support
+- [ ] 2. tmux installed and configured (/etc/tmux.conf)
 - [ ] 3. X11 tools installed
 - [ ] 4. SSH public key login for stack and root
 - [ ] 5. sshd: X11 forwarding + password authentication
@@ -238,17 +239,17 @@ failure — fix ownership after each clean (see
 root-owned share paths). Run the `chown` on the **NFS server** when the
 export lives on another host.
 
-## 2. tmux with mouse support
+## 2. tmux configuration
 
 The remote-vm-access skill drives the VM through a tmux session, and the user
-interactively attaches to it. Enable mouse support so that selecting
-with the mouse and scrolling work as expected (see the notes on
+interactively attaches to it. Leave the mouse to the terminal so that
+plain drag-select and the usual copy shortcut work without Shift (see
 copy/paste below).
 
 ```bash
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tmux
 sudo tee /etc/tmux.conf > /dev/null <<'EOF'
-set -g mouse on
+set -g mouse off
 set -g set-clipboard off
 EOF
 ```
@@ -259,7 +260,7 @@ each line would be executed as a separate shell line. Flatten it to a
 single line first:
 
 ```bash
-printf 'set -g mouse on\nset -g set-clipboard off\n' | \
+printf 'set -g mouse off\nset -g set-clipboard off\n' | \
     sudo tee /etc/tmux.conf > /dev/null
 ```
 
@@ -269,20 +270,18 @@ setup is per-VM, not per-user. The `remote-vm-access` skill runs tmux as the
 (separate tmux servers); a system-wide config covers both without
 needing per-user copies.
 
-**Copy/paste behavior with `mouse on` and `set-clipboard off`:** mouse
-scrolling and pane selection still work, but releasing a mouse drag no
-longer copies anything — `set-clipboard off` disables the OSC 52
-clipboard integration entirely, so selections stay local to tmux. To
-copy text, hold `Shift` while dragging to bypass tmux mouse handling and
-get a plain terminal selection, then copy it with `Ctrl+Shift+C` (or the
-terminal's context menu). Without `Shift`, the terminal never sees the
-selection, so `Ctrl+Shift+C` after a tmux drag does nothing useful — the
-key falls through to the application as `Ctrl+C` (it can kill htop and
-friends).
+**Copy/paste with `mouse off` and `set-clipboard off`:** tmux does not
+capture the mouse, so the terminal handles selection and copy (for
+example `Ctrl+Shift+C` or the emulator's context menu). `set-clipboard
+off` disables OSC 52 clipboard integration so tmux never pushes a
+selection to the system clipboard on release. Tradeoff: no tmux mouse pane
+switching, resizing, or in-pane scroll — use the prefix key, keyboard
+shortcuts, or the terminal scrollback.
 
-Set `set-clipboard external` instead of `off` to restore copy-on-release
-via OSC 52 (works over SSH, no X11/agent needed) if that behavior is
-preferred later.
+For tmux mouse scrolling and pane selection instead, use `set -g mouse on`
+with `set -g set-clipboard off` and copy with **Shift+drag** so the
+terminal sees the selection; a plain `Ctrl+C` after a tmux drag can still
+reach the application (for example killing htop).
 
 ## 3. X11 tools
 
