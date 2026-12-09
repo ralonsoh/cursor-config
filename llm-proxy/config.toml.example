@@ -26,6 +26,14 @@ api_key = "sk-replace-me"
 # api_key_header = "Authorization"
 # api_key_prefix = "Bearer"
 
+# Global request-body parameter renames, applied to every JSON body
+# regardless of the model. Use this for gateways that follow OpenAI's
+# deprecation of `max_tokens` and require `max_completion_tokens`: the
+# client's value is kept, only the key changes. Skipped when the target
+# key is already present in the request.
+# [rename_params]
+# max_tokens = "max_completion_tokens"
+
 # Rules are evaluated top to bottom; the first `match` hit wins.
 # `match` is a regular expression tested against the request's `model` field.
 # `param` may be dotted (e.g. "output_config.effort") for Anthropic-style APIs.

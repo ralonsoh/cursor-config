@@ -112,6 +112,63 @@ class TestTransform(unittest.TestCase):
         self.assertEqual(data["messages"], [])
 
 
+class TestRenameParams(unittest.TestCase):
+    RENAMES = {"max_tokens": "max_completion_tokens"}
+
+    def test_renames_client_param(self) -> None:
+        payload = body("vendor/model-a", max_tokens=64)
+        out, note, _ = transform(payload, [rule("model-a", "high")],
+                                 rename_params=self.RENAMES)
+        data = json.loads(out)
+        self.assertEqual(data["max_completion_tokens"], 64)
+        self.assertNotIn("max_tokens", data)
+
+    def test_rename_applies_without_matching_rule(self) -> None:
+        # Renames are global: they run even when no model rule matches.
+        payload = body("gpt-5.4", max_tokens=128)
+        out, note, _ = transform(payload, [rule("model-a", "high")],
+                                 rename_params=self.RENAMES)
+        data = json.loads(out)
+        self.assertEqual(data["max_completion_tokens"], 128)
+        self.assertNotIn("max_tokens", data)
+        self.assertIn("renamed", note)
+
+    def test_rename_applies_to_no_model_request(self) -> None:
+        payload = json.dumps({"messages": [], "max_tokens": 32}).encode()
+        out, note, _ = transform(payload, [rule(".*", "high")],
+                                 rename_params=self.RENAMES)
+        data = json.loads(out)
+        self.assertEqual(data["max_completion_tokens"], 32)
+        self.assertNotIn("max_tokens", data)
+        self.assertIn("renamed", note)
+
+    def test_rename_skipped_when_target_present(self) -> None:
+        payload = body("vendor/model-a", max_tokens=64,
+                       max_completion_tokens=100)
+        out, _, _ = transform(payload, [rule("model-a", "high")],
+                              rename_params=self.RENAMES)
+        data = json.loads(out)
+        self.assertEqual(data["max_completion_tokens"], 100)
+        self.assertEqual(data["max_tokens"], 64)
+
+    def test_rename_keeps_none_noop(self) -> None:
+        # Absent source key: nothing happens, no note.
+        payload = body("vendor/model-a", temperature=0.2)
+        out, note, _ = transform(payload, [rule("model-a", "high")],
+                                 rename_params=self.RENAMES)
+        data = json.loads(out)
+        self.assertNotIn("max_completion_tokens", data)
+        self.assertIn("injected", note)
+        self.assertNotIn("renamed", note)
+
+    def test_rename_no_renames_configured(self) -> None:
+        payload = body("vendor/model-a", max_tokens=64)
+        out, _, _ = transform(payload, [rule("model-a", "high")])
+        data = json.loads(out)
+        self.assertEqual(data["max_tokens"], 64)
+        self.assertNotIn("max_completion_tokens", data)
+
+
 class TestDefaultModelRouting(unittest.TestCase):
     def setUp(self):
         # A default rule whose model is its literal match pattern.

@@ -79,6 +79,12 @@ class Config:
     timeout: int = 600
     log: bool = True
     rules: list[Rule] = field(default_factory=list)
+    # Global parameter renames applied to every JSON request body,
+    # e.g. {"max_tokens": "max_completion_tokens"} for gateways that
+    # follow OpenAI's deprecation of `max_tokens`. The client-supplied
+    # value is kept; only the key changes. A rename is skipped when the
+    # target key is already present.
+    rename_params: dict[str, str] = field(default_factory=dict)
     # Model name of the first rule with default = true; "" when none is
     # configured.
     default_model: str = ""
@@ -118,6 +124,18 @@ def _set_path(obj: dict[str, Any], dotted: str, value: Any) -> None:
     cur[parts[-1]] = value
 
 
+def _del_path(obj: dict[str, Any], dotted: str) -> None:
+    """Delete a possibly dotted key, ignoring missing intermediates."""
+    parts = dotted.split(".")
+    cur: Any = obj
+    for part in parts[:-1]:
+        if not isinstance(cur, dict) or part not in cur:
+            return
+        cur = cur[part]
+    if isinstance(cur, dict):
+        cur.pop(parts[-1], None)
+
+
 def _model_headers(model: str) -> dict[str, str]:
     """Headers telling the upstream which model to use, for clients that
     signal the model out-of-band (e.g. Cursor's x-cursor-model)."""
@@ -127,8 +145,32 @@ def _model_headers(model: str) -> dict[str, str]:
     }
 
 
+def _rename_params(
+    data: dict[str, Any], renames: dict[str, str]
+) -> list[str]:
+    """Rename top-level body keys per `renames`, keeping client values.
+
+    Returns the list of applied renames, e.g. ["max_tokens ->
+    max_completion_tokens"], for logging. Dotted keys are supported the
+    same way as rule params. A rename is skipped when the target key is
+    already present in the request.
+    """
+    applied: list[str] = []
+    for src, dst in renames.items():
+        value = _get_path(data, src)
+        if value is None or _get_path(data, dst) is not None:
+            continue
+        _set_path(data, dst, value)
+        _del_path(data, src)
+        applied.append(f"{src} -> {dst}")
+    return applied
+
+
 def transform(
-    body: bytes, rules: list[Rule], default_model: str = ""
+    body: bytes,
+    rules: list[Rule],
+    default_model: str = "",
+    rename_params: dict[str, str] | None = None,
 ) -> tuple[bytes, str | None, dict[str, str]]:
     """Return (possibly rewritten body, log note, headers to inject).
 
@@ -146,17 +188,24 @@ def transform(
         return body, None, {}
 
     model = data.get("model")
-    # Skip when absent or empty: a catch-all rule would otherwise inject into
-    # requests that have no model (and `.*` matches the empty string). The
-    # model is still set to the default one, when configured.
+    # Global parameter renames apply to every request, model or not, and
+    # run before model routing so notes list them in the order applied.
+    renames = _rename_params(data, rename_params or {})
     if not isinstance(model, str) or not model:
         if default_model:
             data["model"] = default_model
+            notes = [f"<no model>: routed to default model {default_model}"]
+            notes.extend(f"renamed {r}" for r in renames)
             return (
                 json.dumps(data).encode(),
-                f"<no model>: routed to default model {default_model}",
+                ", ".join(notes),
                 _model_headers(default_model),
             )
+        if renames:
+            notes = [f"<no model>: " + ", ".join(
+                f"renamed {r}" for r in renames
+            )]
+            return json.dumps(data).encode(), ", ".join(notes), {}
         return body, None, {}
 
     for rule in rules:
@@ -174,14 +223,25 @@ def transform(
         else:
             _set_path(data, rule.param, rule.value)
             notes.append(f"injected {rule.param}={rule.value}")
+        notes.extend(f"renamed {r}" for r in renames)
         return json.dumps(data).encode(), f"{model}: " + ", ".join(notes), headers
 
     if default_model:
         data["model"] = default_model
+        notes = [f"{model}: no rule matched, routed to default model"
+                 f" {default_model}"]
+        notes.extend(f"renamed {r}" for r in renames)
         return (
             json.dumps(data).encode(),
-            f"{model}: no rule matched, routed to default model {default_model}",
+            ", ".join(notes),
             _model_headers(default_model),
+        )
+
+    if renames:
+        return (
+            json.dumps(data).encode(),
+            f"{model}: " + ", ".join(f"renamed {r}" for r in renames),
+            {},
         )
 
     return body, None, {}
@@ -244,7 +304,10 @@ class Handler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] = {}
         if body:
             body, note, extra_headers = transform(
-                body, self.cfg.rules, self.cfg.default_model
+                body,
+                self.cfg.rules,
+                self.cfg.default_model,
+                self.cfg.rename_params,
             )
             if note:
                 self._note(note)
@@ -348,6 +411,12 @@ def load_config(path: str | None, upstream: str | None, effort: str | None) -> C
         cfg.api_key = str(raw.get("api_key", cfg.api_key))
         cfg.api_key_header = str(raw.get("api_key_header", cfg.api_key_header))
         cfg.api_key_prefix = str(raw.get("api_key_prefix", cfg.api_key_prefix))
+        # Global body-key renames, e.g. max_tokens -> max_completion_tokens.
+        renames = raw.get("rename_params", {})
+        if isinstance(renames, dict):
+            cfg.rename_params = {
+                str(src): str(dst) for src, dst in renames.items()
+            }
         for entry in raw.get("rules", []):
             rule = Rule(
                 match=re.compile(entry["match"]),
@@ -443,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
             f"[proxy]   unmatched models route to default model"
             f" {cfg.default_model}\n"
         )
+    for src, dst in cfg.rename_params.items():
+        sys.stderr.write(f"[proxy]   renaming body param {src} -> {dst}\n")
     sys.stderr.flush()
 
     try:
