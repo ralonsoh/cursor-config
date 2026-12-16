@@ -272,6 +272,7 @@ Task Progress:
 - [ ] Step 6: Control plane (crc_storage, input, openstack, openstack_init, openstack_deploy) — with the configured operator source
 - [ ] Step 7: EDPM dataplane deployment
 - [ ] Step 8: Verification
+- [ ] Step 9: Print handover summary (versions, OC login, node access)
 - [ ] Teardown (destructive; separate procedure below)
 ```
 
@@ -973,6 +974,130 @@ get their ctlplane address from nmstate inside the guest, so libvirt
 reports unrelated dynamic leases. Read the addresses off the nodes
 (`ip -4 -br a show br-ex`) or trust the deterministic scheme.
 
+### Step 9: Print the handover summary
+
+Always finish a deployment by printing this to the user. It answers the
+three questions that actually come up next — what was built, how to log
+in, and how to reach each node — and it is far cheaper to capture now
+than to reconstruct hours later from a shell history. Run it as the
+deployment user on the hypervisor.
+
+**Versions and branches.** Every value below comes from a live read, not
+from what was requested, so it also acts as a check that the requested
+source actually took effect:
+
+```bash
+cd ~/install_yamls
+eval $(crc oc-env)
+
+echo "install_yamls : $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
+echo "crc binary    : $(crc version | awk -F': ' '/^CRC version/{print $2}')"
+echo "ocp / oc      : $(oc get clusterversion version -o jsonpath='{.status.desired.version}') / $(oc version --client | awk '/Client Version/{print $3}')"
+echo "operator      : $(oc get sub -n openstack-operators openstack-operator \
+    -o jsonpath='{.spec.source}/{.spec.channel} -> {.status.installedCSV}')"
+echo "openstack ver : $(oc get openstackversion -n openstack \
+    -o jsonpath='{.items[0].status.deployedVersion}')"
+echo "openstack pkg : $(oc rsh -n openstack -c neutron-api deploy/neutron \
+    rpm -q openstack-neutron < /dev/null | sed 's/\.el9ost.*//')"
+```
+
+Note the `< /dev/null` on the `oc rsh` line: **`oc rsh` reads stdin**, so
+in a script it swallows every line that follows it and the block silently
+stops there. Redirect stdin for any non-interactive `oc rsh`, and run the
+block from a directory the remote user can stat — from some cwds `oc`
+prints `error: stat .: permission denied` while still returning the
+correct output.
+
+Expected on a Red Hat install: `18-stable`, CRC 2.63.x, OCP 4.22.7,
+`redhat-operators/stable-v1.0 -> openstack-operator.v1.24.0`, and an
+OpenStack release of `18.0.24-*` with an
+`openstack-neutron-22.2.2-18.0.*` package. If the operator line shows
+`openstack-operator-index/alpha`, the wrong source was deployed — see
+"Selecting the operator source".
+
+The `openstack ver` line is the authoritative release: it reads
+`status.deployedVersion` from the `OpenStackVersion` CR, which is what the
+operator actually converged to. It reports the *downstream* build string
+(`18.0.24-20261119.152027`), not an upstream codename, so quote it as-is
+rather than translating it. The neutron RPM is kept as a second, independent
+signal — if the two disagree, the control plane is mid-upgrade.
+
+Two gotchas in the package query: the neutron pod is `deploy/neutron`
+(not `neutron-api`) and it has containers `neutron-api` and
+`neutron-httpd` — both carry the RPM, but `-c` is required or the rsh
+fails with `container neutron-server is not valid`. `rpm -q` on the
+`openstackclient` pod does not work: that pod has no OpenStack RPMs.
+
+**OpenStack API access.** Neither `clouds.yaml` nor an openrc exists on
+the host, and the cluster has no clouds secret. Credentials live inside
+the `openstackclient` pod, which is a **pod** (not a deployment):
+
+```bash
+oc rsh -n openstack openstackclient openstack service list     # works as-is
+oc rsh -n openstack openstackclient cat ~/cloudrc              # OS_* variables
+# or source it for an interactive shell:
+oc rsh -n openstack openstackclient
+. ~/cloudrc && openstack endpoint list
+```
+
+`~/cloudrc` inside that pod holds `OS_AUTH_URL=https://keystone-public-openstack.apps-crc.testing`,
+`OS_USERNAME=admin` and the admin password; `~/.config/openstack/clouds.yaml`
+is also there. Do not copy the password into a transcript — reference the
+file.
+
+**CRC VM access.** The VM is `core@192.168.130.11` on the `crc` libvirt
+network, reachable with the key CRC generates at deploy time. There is no
+`crc ssh` subcommand (`crc ssh` errors with `unknown command "ssh"`):
+
+```bash
+ssh -i ~/.crc/machines/crc/id_ed25519 core@192.168.130.11
+```
+
+`crc ip` prints `192.168.130.11`, and `crc_attach_default_interface` also
+puts `192.168.122.10` on the VM's `enp6s0`. Note `crc status` and
+`crc console --credentials` can fail with a missing
+`~/.crc/sockets/crc-http.sock` on a perfectly healthy cluster (the crc
+daemon is not running); `oc` and `ssh` are unaffected.
+
+**EDPM node access.** Computes are `192.168.122.100+`, networkers
+`192.168.122.200+`. Use the ansibleee key — it is the only one injected
+into the nodes' `authorized_keys`:
+
+```bash
+KEY=~/install_yamls/out/edpm/ansibleee-ssh-key-id_rsa
+ssh -i $KEY root@192.168.122.100    # edpm-compute-0
+ssh -i $KEY root@192.168.122.200    # edpm-networker-0
+```
+
+For name-based access (`ssh edpm-compute-0`), install the `~/.ssh/config`
+stanza from "EDPM node names and access"; from a workstation outside the
+hypervisor, use the `ProxyCommand` form in "Access from your workstation".
+Print the concrete list rather than a pattern:
+
+```bash
+for i in $(seq 0 $((EDPM_TOTAL_NODES-1)));     do echo "edpm-compute-$i   192.168.122.$((100+i))"; done
+for i in $(seq 0 $((EDPM_TOTAL_NETWORKERS-1))); do echo "edpm-networker-$i 192.168.122.$((200+i))"; done
+```
+
+**OC login.** The kubeadmin password is generated per deployment; read it,
+never assume it. `crc console --credentials` is unreliable (see above):
+
+```bash
+KPWD=$(cat ~/.crc/machines/crc/kubeadmin-password)
+oc login -u kubeadmin -p "$KPWD" https://api.crc.testing:6443
+oc whoami --show-console      # console-openshift-console.apps-crc.testing
+```
+
+The same password is in `~/install_yamls/.secrets.env` as
+`KUBEADMIN_PWD`. When running commands non-interactively (`ssh host 'cmd'`,
+Makefile recipes), set `KUBECONFIG=~/.crc/machines/crc/kubeconfig` and
+`eval $(crc oc-env)` inside that shell, or `oc` fails with
+`the server has asked for the client to provide credentials`.
+
+Finish by reporting the summary plus the canonical access commands, and
+confirm the cluster is healthy in the same breath (`oc get
+openstackcontrolplane -n openstack` → `True`, both nodeSets `Ready`).
+
 ## Teardown
 
 Destructive and irreversible. Verified end-to-end on RHEL 9.4.
@@ -1342,6 +1467,11 @@ Teardown gotchas:
 - **`oc exec deploy/openstackclient ...` → "deployments.apps
   \"openstackclient\" not found"** — `openstackclient` is a pod. Use
   `oc rsh -n openstack openstackclient <cmd>`.
+- **A script using `oc rsh` stops halfway through with no error** — `oc rsh`
+  consumes stdin, so it eats the rest of the script. Add `< /dev/null`
+  whenever the rsh is non-interactive. A related cosmetic error,
+  `error: stat .: permission denied`, appears when the current directory is
+  not stat-able by the remote process; the command still succeeds.
 - **`crc status` / `crc console --credentials` fail with "crc does not seem
   to be setup correctly" or a missing
   `~/.crc/sockets/crc-http.sock`** — happens on a perfectly healthy
