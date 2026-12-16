@@ -173,6 +173,13 @@ Note `EDPM_COMPUTE_*` variables apply to networkers too (there is no separate
 `EDPM_NETWORKER_RAM`); set them again on the `edpm_networker` line if the
 networkers need a different size.
 
+The `edpm_compute`/`edpm_networker` **targets** take no sizing arguments, but
+the numbers above are not the defaults: `gen-edpm-node-common.sh` falls back
+to `EDPM_COMPUTE_VCPUS=2`, `EDPM_COMPUTE_RAM=4`, `EDPM_COMPUTE_DISK_SIZE=20`
+unless `STANDALONE=true` (then 8/20/70). Always pass them explicitly, or the
+nodes come up far too small for EDPM. Confirm what was actually built with
+`virsh --connect qemu:///system dominfo edpm-compute-0`.
+
 #### EDPM node names and access (optional, as the deployment user)
 
 `virt-customize` sets the hostname **inside** each node
@@ -209,9 +216,15 @@ mkdir -p ~/.ssh/config.d ~/.ssh/known_hosts.d
 chmod 600 ~/.ssh/config.d/edpm
 
 grep -q 'Include config.d/\*' ~/.ssh/config 2>/dev/null || \
-    printf 'Include config.d/*\n' >> ~/.ssh/config
+    printf 'Include config.d/*\n' | cat - ~/.ssh/config > ~/.ssh/config.new && \
+    mv ~/.ssh/config.new ~/.ssh/config
 chmod 600 ~/.ssh/config   # ssh IGNORES a config that is group/world writable
 ```
+
+Note the `Include` must be at the **top** of `~/.ssh/config`. Appending it
+(`printf 'Include config.d/*' >> ~/.ssh/config`) places it inside whatever
+`Host` block happens to be last, so none of the EDPM aliases resolve and
+`ssh edpm-compute-0` still fails with `Name or service not known`.
 
 Then these are complete commands — no `-i`, no `-l`, no IP:
 
@@ -275,6 +288,60 @@ Also note the control plane has no `controller-*` VMs to SSH into — the
 OpenStack services run as pods inside the CRC VM (`oc get pods -n openstack`,
 `oc rsh ...` to inspect them).
 
+#### Access from your workstation (not the hypervisor)
+
+The `~/.ssh/config` block above only works **on the hypervisor**, because
+192.168.122.0/24 exists there. From a laptop the EDPM nodes need a jump
+host. Copy the ansibleee key over once, then add stanzas that chain
+through the hypervisor:
+
+```bash
+# on the workstation
+ssh <host> 'cat ~/install_yamls/out/edpm/ansibleee-ssh-key-id_rsa' \
+    > ~/.ssh/id_rsa_edpm_crc
+chmod 600 ~/.ssh/id_rsa_edpm_crc
+
+mkdir -p ~/.ssh/config.d
+{
+  cat <<'EOF'
+Host edpm-compute-0 edpm-compute-1 edpm-compute-2 edpm-networker-0 edpm-networker-1 edpm-networker-2
+  User root
+  ProxyCommand ssh -o LogLevel=ERROR -W %h:%p <host>
+  IdentityFile ~/.ssh/id_rsa_edpm_crc
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+
+EOF
+  for i in 0 1 2; do
+      printf 'Host edpm-compute-%s\n  HostName 192.168.122.%s\n\n' "$i" "$((100+i))"
+  done
+  for i in 0 1 2; do
+      printf 'Host edpm-networker-%s\n  HostName 192.168.122.%s\n\n' "$i" "$((200+i))"
+  done
+} > ~/.ssh/config.d/edpm
+chmod 600 ~/.ssh/config.d/edpm
+
+# Include MUST be first in the file (see the note above)
+sed -i '1i Include config.d/*\n' ~/.ssh/config
+chmod 600 ~/.ssh/config
+```
+
+`ProxyCommand ssh -W` is preferred over `ProxyJump` here so the
+`Permanently added ... to the list of known hosts` notice from the jump
+hop does not leak into every command's output. Then `ssh edpm-compute-0`
+and `scp ... edpm-networker-2:/tmp/` work from the workstation.
+
+Verify all six in one shot:
+
+```bash
+for h in edpm-compute-{0,1,2} edpm-networker-{0,1,2}; do
+    printf '%-18s ' "$h"; ssh -o BatchMode=yes "$h" hostname
+done
+```
+
+
 ### Step 6: Control plane (~30-50 min)
 
 ```bash
@@ -296,12 +363,133 @@ oc wait openstackcontrolplane openstack-galera-network-isolation -n openstack \
 DATAPLANE_TOTAL_NODES=<n> make edpm_wait_deploy   # 30m oc wait may time out!
 DATAPLANE_TOTAL_NODES=<n> make edpm_nova_discover_hosts
 
-# with networkers — KNOWN ISSUES, see Troubleshooting:
-# 1. edpm_deploy_networker references out/operator/dataplane-operator/... (missing on master)
-ln -sfn ~/install_yamls/out/operator/openstack-operator ~/install_yamls/out/operator/dataplane-operator
-DATAPLANE_TOTAL_NETWORKER_NODES=<m> make edpm_deploy_networker
-# 2. it REPLACES the deployment nodeSets (spec is immutable); recreate with both:
-oc delete openstackdataplanedeployment edpm-deployment -n openstack
+# with networkers — see "Networkers as external gateways" below.
+# Do NOT run `make edpm_deploy_networker`: it applies a CR that fails
+# validation. Run the prep target only and fix the rendered CR first.
+DATAPLANE_TOTAL_NETWORKER_NODES=<m> make edpm_deploy_networker_prep
+```
+
+### Networkers as external gateways
+
+`edpm_deploy_networker_prep` renders a usable nodeSet only after two
+fixes, and `make edpm_deploy_networker` must be replaced by a manual
+apply. Both defects below were confirmed on install_yamls master
+(`ae805b6f`, Dec 2026) with 3 networkers.
+
+**Defect 1 — `tlsEnabled: null`.** `edpm_deploy_networker_prep` never
+exports `EDPM_TLS_ENABLED` (the compute target does, via
+`DATAPLANE_TLS_ENABLED ?= true`). The generated kustomization therefore
+carries `op: replace /spec/tlsEnabled value:` with an empty value, and
+the rendered CR ships `tlsEnabled: null`. The CRD default is `true`, but
+an explicit `null` overrides it, so the nodeSet silently deploys without
+TLS while the control plane runs with TLS. Compare the rendered compute
+CR (`tlsEnabled: true`) with the networker one (`tlsEnabled: null`).
+
+**Defect 2 — network config template/tool mismatch.**
+`gen-edpm-kustomize.sh` injects `edpm_network_config_tool: nmstate`
+(`DATAPLANE_NETWORK_CONFIG_TOOL ?= nmstate`), but the `networker`
+scenario's only `network_config_template` is the **os-net-config** format
+template from `base/files/nic-config.j2` (`network_config:` /
+`type: ovs_bridge`). The compute path avoids this because
+`DATAPLANE_KUSTOMIZE_SCENARIO=preprovisioned` is upgraded to `nmstate`,
+whose `values.yaml` carries an inline **nmstate** template
+(`interfaces:` / `type: ovs-bridge`). The networker target hardcodes
+`DATAPLANE_KUSTOMIZE_SCENARIO=networker` and has no equivalent upgrade,
+so nmstate would be handed an os-net-config template. Fix: mirror the
+compute nodeSet's `edpm_network_config_template` and bridge vars.
+
+**Defect 3 — the raw scenario source is the wrong input.**
+`out/openstack/dataplane/networker_cr/dataplane.yaml` is the *raw*
+scenario (2 nodes at `192.168.122.100`/`.101`, i.e. the **compute** IPs).
+Patching that file yields "node edpm-networker-N already exists in
+another cluster" because those nodes belong to the compute nodeSet. Work
+from the kustomize-rendered output (`oc kustomize
+out/openstack/dataplane/networker_cr`), which has the correct 3 nodes at
+`.200`-`.202`.
+
+**Defect 4 — `edpm_deploy_networker` applies a stale services dir.**
+It runs `oc apply -f ${OPERATOR_BASE_DIR}/${OPERATOR_NAME}-operator/config/services`,
+where `OPERATOR_NAME=dataplane` but the repo is now `openstack-operator`
+(dataplane-operator was merged). The symlink below makes that path
+resolve, but note the apply is unnecessary — the compute deploy already
+installed the services.
+
+**Defect 5 — the deployment nodeSets are replaced, not appended.**
+`edpm_deploy_networker` applies its own `OpenStackDataPlaneDeployment`
+containing *only* the networker nodeSet; because `spec` is immutable the
+apply fails, and a delete/recreate with just that nodeSet drops the
+computes. Always recreate with **both** nodeSets.
+
+Corrected procedure:
+
+```bash
+cd ~/install_yamls
+eval $(crc oc-env)
+# The prep step needs the merged-operator symlink to resolve its paths.
+ln -sfn ~/install_yamls/out/operator/openstack-operator \
+        ~/install_yamls/out/operator/dataplane-operator
+
+DATAPLANE_TOTAL_NETWORKER_NODES=<m> make edpm_deploy_networker_prep
+
+# Reference the nodeset that already deployed successfully.
+oc get openstackdataplanenodeset openstack-edpm-ipam -n openstack -o yaml \
+    > /tmp/compute-nodeset.yaml
+oc kustomize out/openstack/dataplane/networker_cr > ~/networker-cr.yaml
+
+python3 - <<'PY'
+import yaml, copy
+cav = yaml.safe_load(open("/tmp/compute-nodeset.yaml"))["spec"][
+    "nodeTemplate"]["ansible"]["ansibleVars"]
+docs = [d for d in yaml.safe_load_all(open("/home/ospng/networker-cr.yaml")) if d]
+out = []
+for d in docs:
+    # Drop the os-net-config template: it cannot drive nmstate.
+    if d.get("kind") == "ConfigMap" and "network_config_template" in d.get("data", {}):
+        continue
+    out.append(d)
+for d in out:
+    if d.get("kind") != "OpenStackDataPlaneNodeSet":
+        continue
+    spec, nt = d["spec"], d["spec"]["nodeTemplate"]["ansible"]
+    av = nt["ansibleVars"]
+    spec["tlsEnabled"] = True                      # Defect 1
+    for k in ("edpm_network_config_template",       # Defect 2
+              "edpm_network_config_hide_sensitive_logs",
+              "edpm_network_config_tool",
+              "neutron_physical_bridge_name",
+              "ctlplane_dns_nameservers",
+              "dns_search_domains",
+              "edpm_selinux_mode"):
+        if k in cav:
+            av[k] = copy.deepcopy(cav[k])
+    av["edpm_enable_chassis_gw"] = True             # external gateway role
+    av["edpm_ovn_bridge_mappings"] = ["datacentre:br-ex"]
+    nt["ansibleVarsFrom"] = [
+        e for e in nt.get("ansibleVarsFrom", [])
+        if e.get("configMapRef", {}).get("name") != "network-config-template-ipam-networker"
+    ]
+yaml.safe_dump_all(out, open("/home/ospng/networker-fixed.yaml", "w"),
+                   default_flow_style=False)
+PY
+
+# Apply only the configmaps + nodeset, NOT the deployment document.
+python3 - <<'PY'
+import yaml
+docs = [d for d in yaml.safe_load_all(open("/home/ospng/networker-fixed.yaml")) if d]
+keep = [d for d in docs if d["kind"] != "OpenStackDataPlaneDeployment"]
+yaml.safe_dump_all(keep, open("/home/ospng/networker-nodeset-only.yaml", "w"),
+                   default_flow_style=False)
+PY
+oc apply -f ~/networker-nodeset-only.yaml
+
+# Recreate the deployment with BOTH nodeSets (Defect 5).
+oc annotate openstackdataplanedeployment edpm-deployment -n openstack \
+    dataplane.openstack.org/confirm-delete=true --overwrite 2>/dev/null || true
+oc delete openstackdataplanedeployment edpm-deployment -n openstack \
+    --ignore-not-found --timeout=10m
+oc wait --for=delete openstackdataplanedeployment/edpm-deployment \
+    -n openstack --timeout=10m 2>/dev/null || true
+
 cat <<EOF | oc apply -f -
 apiVersion: dataplane.openstack.org/v1beta1
 kind: OpenStackDataPlaneDeployment
@@ -313,21 +501,79 @@ spec:
   - openstack-edpm-ipam
   - openstack-edpm-ipam-networker
 EOF
-# wait for both:
-oc wait openstackdataplanenodeset openstack-edpm-ipam -n openstack --for condition=Ready --timeout=40m
-oc wait openstackdataplanenodeset openstack-edpm-ipam-networker -n openstack --for condition=Ready --timeout=40m
+
+# The redeploy re-runs BOTH nodeSets (~30-40 min for 3+3), not just the
+# networkers. Wait for both, then discover the hosts.
+oc wait openstackdataplanenodeset openstack-edpm-ipam -n openstack \
+    --for condition=Ready --timeout=60m
+oc wait openstackdataplanenodeset openstack-edpm-ipam-networker -n openstack \
+    --for condition=Ready --timeout=60m
 make edpm_nova_discover_hosts
 ```
+
+Verify the gateway role actually landed. Per networker, `ovs-vsctl get
+Open_vSwitch . external_ids` must show `ovn-cms-options=enable-chassis-as-gw`
+and `ovn-bridge-mappings="datacentre:br-ex"`. In the OVN NB DB the
+router's `HA_Chassis_Group` must contain only networker (and `crc`)
+chassis — computes have an empty `ovn-cms-options` and are excluded:
+
+```bash
+oc rsh -n openstack ovsdbserver-nb-0 sh -c \
+  'ovn-nbctl --db=unix:/etc/ovn/ovnnb_db.sock list HA_Chassis'
+oc rsh -n openstack ovsdbserver-sb-0 sh -c \
+  'ovn-sbctl --db=unix:/etc/ovn/ovnsb_db.sock --columns=name,hostname,other_config list Chassis'
+```
+
+Note `ovn-nbctl`/`ovn-sbctl` do not read the cluster connection from the
+environment inside the pods; pass `--db=unix:/etc/ovn/ovnnb_db.sock`
+(NB) or `.../ovnsb_db.sock` (SB) explicitly, and note the SB socket
+lives in the `ovsdbserver-sb-0` pod, not the NB one.
 
 ### Step 8: Verification
 
 ```bash
 oc get openstackcontrolplane -n openstack                     # STATUS True
 oc get openstackdataplanenodeset -n openstack                 # all True
-oc rsh openstackclient openstack compute service list -c Host -c Binary -c Status -f value
-oc rsh openstackclient openstack network agent list -c Binary -c Host -c Alive -f value
+oc rsh -n openstack openstackclient openstack compute service list \
+    -c Host -c Binary -c Status -c State -f value
+oc rsh -n openstack openstackclient openstack network agent list \
+    -c Binary -c Host -c Alive -f value
 # networkers run ovn-controller but NOT neutron-ovn-agent/nova-compute — that is correct
 ```
+
+The `openstackclient` resource is a **pod**, not a deployment. `oc exec -n
+openstack deploy/openstackclient` fails with `deployments.apps
+"openstackclient" not found`; use `oc rsh -n openstack openstackclient`.
+`openstack hypervisor list` is the quickest check that all computes
+registered.
+
+To prove the external gateway actually forwards, create a provider
+network on the networkers' `br-ex` physical network (`datacentre`), a
+tenant network, and a router with an external gateway — then ping the
+floating IP from the hypervisor. A reply with `ttl=63` confirms the
+packet crossed the router on a networker:
+
+```bash
+OSC() { oc rsh -n openstack openstackclient "$@"; }
+OSC openstack network create public --external \
+    --provider-network-type flat --provider-physical-network datacentre
+OSC openstack subnet create public-subnet --network public \
+    --subnet-range 192.168.122.0/24 --gateway 192.168.122.1 --no-dhcp \
+    --allocation-pool start=192.168.122.150,end=192.168.122.180
+OSC openstack network create demo-net
+OSC openstack subnet create demo-subnet --network demo-net \
+    --subnet-range 10.0.0.0/24 --gateway 10.0.0.1
+OSC openstack router create demo-router
+OSC openstack router add subnet demo-router demo-subnet
+OSC openstack router set demo-router --external-gateway public
+# boot a CirrOS VM on demo-net, attach a floating IP, then:
+ping -c3 <floating-ip>
+```
+
+Do not rely on `virsh net-dhcp-leases default` for node IPs: EDPM nodes
+get their ctlplane address from nmstate inside the guest, so libvirt
+reports unrelated dynamic leases. Read the addresses off the nodes
+(`ip -4 -br a show br-ex`) or trust the deterministic scheme.
 
 ## Teardown
 
@@ -590,6 +836,28 @@ Teardown gotchas:
 - **`edpm_deploy_networker`: "path out/operator/dataplane-operator/config/services
   does not exist"** — install_yamls bug (dataplane-operator merged into
   openstack-operator). Symlink workaround in Step 7.
+- **Networker nodeSet rejected: "node edpm-networker-N already exists in
+  another cluster"** — you patched the raw scenario
+  (`out/openstack/dataplane/networker_cr/dataplane.yaml`), whose nodes are
+  the *compute* IPs (192.168.122.100/.101). Patch the kustomize-rendered
+  output (`oc kustomize out/openstack/dataplane/networker_cr`) instead; it
+  carries the real `.200`-`.202` addresses. See "Networkers as external
+  gateways".
+- **Networker nodeSet deploys with TLS off while the control plane has TLS
+  on** — `edpm_deploy_networker_prep` never exports `EDPM_TLS_ENABLED`, so
+  the rendered CR has `tlsEnabled: null`, which overrides the CRD default
+  of `true`. Set it explicitly.
+- **`oc exec deploy/openstackclient ...` → "deployments.apps
+  \"openstackclient\" not found"** — `openstackclient` is a pod. Use
+  `oc rsh -n openstack openstackclient <cmd>`.
+- **`crc status` / `crc console --credentials` fail with "crc does not seem
+  to be setup correctly" or a missing
+  `~/.crc/sockets/crc-http.sock`** — happens on a perfectly healthy
+  deployment (the `crc` daemon socket is not running), exactly like the
+  teardown wording noted below. Read the kubeadmin password from
+  `~/install_yamls/.secrets.env` (`KUBEADMIN_PWD`) or
+  `~/.crc/machines/crc/kubeadmin-password` instead; `oc` keeps working via
+  `eval $(crc oc-env)`.
 - **`OpenStackDataPlaneDeployment Spec is immutable`** — delete and recreate
   the deployment CR with the full nodeSets list (Step 7).
 - **`deletion of a running deployment not allowed`** — newer dataplane-operator
@@ -630,3 +898,20 @@ Teardown gotchas:
 - EDPM IPs: computes 192.168.122.100+, networkers 192.168.122.200+
 - Teardown: see the **Teardown** section above (ordered; the old one-line
   `make ..._cleanup` list left networker nodeSets and VMs behind)
+- Physical network name on the EDPM `br-ex` bridge: `datacentre`
+  (`edpm_ovn_bridge_mappings: ["datacentre:br-ex"]` — the `edpm_ovn`
+  role default). A provider network created with
+  `--provider-physical-network datacentre` therefore lands on the
+  networkers' uplink.
+- CRC's own VM address is `192.168.130.11` on the `crc` libvirt network.
+  The `default` interface attached by `crc_attach_default_interface`
+  adds `192.168.122.10` enp6s0 inside the guest; `crc ip` and
+  `virsh domifaddr crc` keep reporting only `.130.11`, which is correct.
+- Verified reference topology (Dec 2026, install_yamls `ae805b6f`,
+  CRC 4.22.7, openstack-operator 19.0.0, host 112 vCPU / 250 GB):
+  CRC 16 vCPU / 64 GB / 200 GB, 3 computes + 3 networkers at
+  8 vCPU / 24 GB / 75 GB. Wall clock: CRC ~25 min (6.2 GB bundle +
+  boot), control plane ~50 min, computes ~30 min, networkers ~30 min,
+  and ~35 min more because adding the networkers re-runs the compute
+  nodeSet. Budget ~2.5 h end to end.
+
