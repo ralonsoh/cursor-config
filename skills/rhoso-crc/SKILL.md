@@ -1,12 +1,13 @@
 ---
 name: rhoso-crc
 description: >-
-  Deploy a full RHOSO 18.0 environment on CRC (CodeReady Containers) on a
-  remote baremetal host: host prerequisites, pull secret, CRC VM, OpenStack
-  control plane, and EDPM compute/networker nodes via install_yamls. Use when
-  the user asks to deploy CRC, deploy RHOSO on CRC, create a CRC-based
-  OpenStack environment, or mentions rhoso-crc, install_yamls make targets,
-  or EDPM nodes on CRC.
+  Deploy a full RHOSO environment (18.x, 19.x, or upstream quay) on CRC
+  (CodeReady Containers) on a remote baremetal host: host prerequisites,
+  pull secret, CRC VM, OpenStack control plane, and EDPM compute/networker
+  nodes via install_yamls. Covers picking the install_yamls branch and the
+  operator source (Red Hat catalog vs quay index). Use when the user asks to
+  deploy CRC, deploy RHOSO on CRC, create a CRC-based OpenStack environment,
+  or mentions rhoso-crc, install_yamls make targets, or EDPM nodes on CRC.
 ---
 
 # RHOSO on CRC deployment
@@ -33,10 +34,222 @@ Ask the user (use AskQuestion) for anything not already known:
    24 networker), disk GB (75).
 4. **Deployment user** (default `ospng`) — created with passwordless sudo
    and SSH key access.
+5. **install_yamls branch / release series** — which `rhos-<n>` generation
+   to deploy. Do NOT default silently. If the user does not know, list the
+   available release branches and ask (see "Selecting the release series"
+   below). The branch decides the *tooling* and the default catalog tag; it
+   does not by itself pin the operator version.
+6. **Operator source** — `redhat` (Red Hat catalog, downstream release) or
+   `quay` (upstream continuous `alpha`). Ask explicitly; this is the single
+   lever that decides the OpenStack version actually deployed. See
+   "Selecting the operator source" below.
+7. **Operator version** — once the source is known, list what that catalog
+   actually offers and confirm the choice with the user. For `redhat` this
+   is a channel/CSV (e.g. `stable-v1.0` → `openstack-operator.v1.24.0`); for
+   `quay` it is an index tag (e.g. `latest`, `19.0-beta-latest`).
 
 Do not start CRC deployment until the pull secret passes the validation in
 Step 0. An invalid `registry.redhat.io` entry blocks `make openstack` with
 openshift-marketplace catalog pods in `ImagePullBackOff`.
+
+Items 5-7 are mandatory and must not be guessed: choosing the wrong
+operator source silently deploys the wrong OpenStack release (for example a
+`quay` `alpha` index installing a 2026.2 build when 18.0 was requested).
+
+## Selecting the release series (install_yamls branch)
+
+install_yamls publishes **no version tags** — only branches. It carries
+`-latest` Docker tags, not release tags, and `x.y.z` images live in the
+registries, not in this repo. So "which version of install_yamls" always
+means "which branch".
+
+List the release branches (run anywhere with network access):
+
+```bash
+git ls-remote --heads https://github.com/openstack-k8s-operators/install_yamls.git \
+  | awk '{print $2}' | sed 's#refs/heads/##' \
+  | grep -E '^[0-9]+(\.[0-9]+)+(-(fr[0-9]+|beta|proposed))?$|^[0-9]+-stable$|^(main|stable)$' \
+  | sort -V
+```
+
+Verified output (Dec 2026):
+
+```
+18-stable              # 18.x maintenance branch — use for RHOSO 18.0
+18.0-fr1 … 18.0-fr7    # feature-release snapshots
+18.0.0-proposed        # 18.0 GA proposal
+19.0-beta              # 19.x
+main                   # upstream dev — NOT a release
+stable                 # legacy
+```
+
+Ask the user which series, then clone and keep the branch recorded for the
+rest of the run:
+
+```bash
+git clone -b <branch> https://github.com/openstack-k8s-operators/install_yamls ~/install_yamls
+git -C ~/install_yamls log -1 --format='%h %ci %s'    # record the exact commit
+```
+
+For a reproducible run pin the commit instead of a moving branch:
+
+```bash
+git -C ~/install_yamls checkout <sha>
+```
+
+**What the branch does and does not do.** It decides the Makefile, the
+target set, and the default catalog tag (`OPENSTACK_K8S_TAG ?=
+<branch>-latest` on release branches). It does **not** select the operator
+version — `18-stable` still leaves `REDHAT_OPERATORS ?= false`, and
+`scripts/gen-olm.sh` then falls back to `channel=alpha` on the quay index.
+Selecting only a branch is the most common way to end up on the wrong
+release. Fix the source explicitly (next section).
+
+## Selecting the operator source
+
+Two independent knobs, both consumed by `scripts/gen-olm.sh` when it writes
+`out/<operator-namespace>/openstack/op/subscription.yaml`:
+
+| Knob | Variable | Values |
+| ---- | -------- | ------ |
+| Catalog | `OPERATOR_SOURCE` | `redhat-operators` \| `openstack-operator-index` |
+| Channel | `OPERATOR_CHANNEL` | `stable-v1.0` \| `alpha` |
+
+`install_yamls` sets both from a single switch, `REDHAT_OPERATORS`:
+
+```makefile
+REDHAT_OPERATORS ?= false
+ifeq ($(REDHAT_OPERATORS), true)
+	OPERATOR_CHANNEL          ?= stable-v1.0
+	OPERATOR_SOURCE           ?= redhat-operators
+	OPERATOR_SOURCE_NAMESPACE ?= openshift-marketplace
+endif
+```
+
+Confirm the resolution before deploying. This probe prints the effective
+values (run in `~/install_yamls`):
+
+```bash
+printf 'include Makefile\nprobe:\n\t@echo "channel=[$(OPERATOR_CHANNEL)] source=[$(OPERATOR_SOURCE)]"\n' > /tmp/probe.mk
+make -s -f /tmp/probe.mk probe                          # → [] []   (falls back to alpha/quay)
+make -s -f /tmp/probe.mk probe REDHAT_OPERATORS=true    # → [stable-v1.0] [redhat-operators]
+```
+
+Empty values in the first case are expected and are the trap: `gen-olm.sh`
+then uses `OPERATOR_CHANNEL:-alpha` / `OPERATOR_SOURCE:-openstack-operator-index`.
+
+### What each source actually carries
+
+| | `redhat` (`redhat-operators`) | `quay` (`openstack-operator-index`) |
+| - | ----------------------------- | ----------------------------------- |
+| Channel | `stable-v1.0` | `alpha` |
+| CSV (Dec 2026) | `openstack-operator.v1.24.0` | `openstack-operator.v19.0.0` |
+| Operator images | `registry.redhat.io/rhoso-operators/*` | `quay.io/openstack-k8s-operators/*` |
+| Service images | `registry.redhat.io/rhoso/*` | `quay.io/openstack-s2i-containers/*` |
+| OpenStack version | RHOSO 18.0 (e.g. `18.0.24`) | upstream continuous (e.g. 2026.2) |
+| Pull secret needed | yes | no |
+
+Both catalogs ship **a single** `openstack-operator` package containing all
+per-service operators as `relatedImages`. There is no separate
+`neutron-operator` package to subscribe to in either catalog.
+
+### Retrieving the possible versions
+
+**Red Hat — list the real image versions.** The `rhoso` registry is
+version-tagged, so this is a genuine list (21 versions Dec 2026):
+
+```bash
+skopeo list-tags --authfile ~/pull-secret.txt \
+  docker://registry.redhat.io/rhoso/openstack-neutron-server-rhel9 \
+  | jq -r '.Tags[]' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V
+```
+
+Verified output: `18.0.0 18.0.1 18.0.2 18.0.3 18.0.4 18.0.6 18.0.7 18.0.8
+18.0.9 18.0.10 18.0.11 18.0.12 18.0.13 18.0.14 18.0.15 18.0.16 18.0.17
+18.0.18 18.0.21 18.0.22 18.0.24` (note the gaps: `.5`, `.19`, `.20`, `.23`
+were never published as tags).
+
+Inspect one without pulling it:
+
+```bash
+skopeo inspect --authfile ~/pull-secret.txt --no-tags \
+  docker://registry.redhat.io/rhoso/openstack-neutron-server-rhel9:18.0.22
+```
+
+**These are image versions, not selectable operator versions.** The CSV
+pins images by digest, and the channel advertises only `v1.24.0` (→
+`18.0.24`). Do not promise the user that `install_yamls` can install
+"18.0.22" — it cannot. The tags are for inspection and for per-image
+overrides via `OpenStackVersion.spec.customContainerImages`.
+
+**Red Hat — list the operator CSV the catalog offers:**
+
+```bash
+oc get packagemanifest openstack-operator -n openshift-marketplace \
+  -o jsonpath='{range .status.channels[*]}{.name}{" -> "}{.currentCSV}{"\n"}{end}'
+```
+
+Expect exactly one line: `stable-v1.0 -> openstack-operator.v1.24.0`.
+
+**Quay — list the index tags.** Most tags are commit SHAs and CI noise
+(3264 total, 57 named, several nonsense such as `foo-latest`), so filter
+hard:
+
+```bash
+skopeo list-tags docker://quay.io/openstack-k8s-operators/openstack-operator-index \
+  | jq -r '.Tags[]' \
+  | grep -E '^(main|stable|latest|(([0-9]+-stable)|([0-9]+\.[0-9]+(-(fr[0-9]+|beta))?)|([0-9]+\.[0-9]+\.[0-9]+-proposed))-latest)$' \
+  | sort -V
+```
+
+Verified output:
+
+```
+18-stable-latest
+18.0-fr1-latest … 18.0-fr7-latest
+18.0.0-proposed-latest
+19.0-beta-latest
+latest
+```
+
+**Quay `18-*` tags are stale — do not use them for 18.0.** Decoding the FBC
+inside the published index images:
+
+| Index tag | Bundle it contains |
+| --------- | ------------------ |
+| `latest` | `openstack-operator.v19.0.0` |
+| `19.0-beta-latest` | `openstack-operator.v19.0.0` |
+| `18-stable-latest` | `openstack-operator.v0.8.0` (stale) |
+| `18.0-fr7-latest` | `openstack-operator.v0.7.0` (stale) |
+
+So on quay only `latest` / `19.0-beta-latest` are usable, and both are
+19.x. There is **no working way to get RHOSO 18.0 from quay** — use the
+Red Hat catalog for 18.0.
+
+`skopeo list-tags` on quay needs no credentials, but podman/skopeo may fail
+before reaching the network: `reading JSON file
+"/run/containers/<uid>/auth.json": permission denied`. The cause is the
+root-owned `/run/containers` (mode `0700`) being unreadable for a non-root
+user, not a registry problem. Either point skopeo at a file you own or
+give it a writable runtime dir:
+
+```bash
+REGISTRY_AUTH_FILE=$HOME/pull-secret.txt skopeo list-tags docker://...
+# or
+XDG_RUNTIME_DIR=/run/user/$(id -u) skopeo list-tags docker://...
+```
+
+`registry.redhat.io` needs `--authfile` regardless.
+
+**Inspect what a bundle actually ships** (the definitive check of which
+OpenStack version you will get):
+
+```bash
+oc get csv -n openstack-operators -o json | jq -r \
+  '.items[].spec.relatedImages[] | select(.name|test("neutron-server")) | .image'
+# registry.redhat.io/rhoso/openstack-neutron-server-rhel9@sha256:…  (18.0)
+# quay.io/openstack-s2i-containers/openstack-neutron-server@sha256:…  (upstream)
+```
 
 ## Connection pattern
 
@@ -52,11 +265,11 @@ an EXIT/DONE marker. The user watches with `tmux attach -t cursor`.
 Task Progress:
 - [ ] Step 0: Validate host + pull secret
 - [ ] Step 1: Host prerequisites (packages, deployment user)
-- [ ] Step 2: Pull secret + clone install_yamls + download_tools
+- [ ] Step 2: Pull secret + clone install_yamls (selected branch) + download_tools
 - [ ] Step 3: Deploy CRC
 - [ ] Step 4: Login + attach default interface
 - [ ] Step 5: EDPM VMs (optional; computes and/or networkers)
-- [ ] Step 6: Control plane (crc_storage, input, openstack, openstack_init, openstack_deploy)
+- [ ] Step 6: Control plane (crc_storage, input, openstack, openstack_init, openstack_deploy) — with the configured operator source
 - [ ] Step 7: EDPM dataplane deployment
 - [ ] Step 8: Verification
 - [ ] Teardown (destructive; separate procedure below)
@@ -103,12 +316,36 @@ often missing from older runbooks.
 
 ```bash
 echo '<pull secret json>' > ~/pull-secret.txt && chmod 600 ~/pull-secret.txt
-git clone https://github.com/openstack-k8s-operators/install_yamls ~/install_yamls
+
+# Clone the branch chosen in "Selecting the release series" (e.g. 18-stable).
+# Do NOT leave this at the default: 'main' is upstream dev, not a release.
+git clone -b <branch> https://github.com/openstack-k8s-operators/install_yamls ~/install_yamls
+git -C ~/install_yamls log -1 --format='%h %ci %s'   # record for reproducibility
+
 cd ~/install_yamls/devsetup && make download_tools  # kubectl, kustomize, operator-sdk, opm, yq... into ~/bin
 # NOTE: download_tools does NOT install crc or oc. The crc binary is fetched
 # by 'make crc' itself (devsetup/scripts/crc-setup.sh downloads it from
 # CRC_URL when not already on PATH); oc comes from ~/.crc/bin/oc after CRC is
 # deployed, via 'eval $(crc oc-env)'.
+```
+
+Make the pull secret available to skopeo/podman for the version queries in
+"Selecting the operator source", and avoid the root-owned `/run/containers`
+permission error:
+
+```bash
+echo 'export REGISTRY_AUTH_FILE=$HOME/pull-secret.txt' >> ~/.bashrc
+```
+
+Immediately after cloning, resolve the operator source and confirm it with
+the user before any deployment step (see the probe in "Selecting the
+operator source"):
+
+```bash
+cd ~/install_yamls
+printf 'include Makefile\nprobe:\n\t@echo "channel=[$(OPERATOR_CHANNEL)] source=[$(OPERATOR_SOURCE)]"\n' > /tmp/probe.mk
+make -s -f /tmp/probe.mk probe                        # quay  → [] []
+make -s -f /tmp/probe.mk probe REDHAT_OPERATORS=true  # redhat → [stable-v1.0] [redhat-operators]
 ```
 
 ### Step 3: Deploy CRC (~20-40 min)
@@ -344,19 +581,97 @@ done
 
 ### Step 6: Control plane (~30-50 min)
 
+Pick the variant that matches the operator source chosen in "Information to
+request" (item 6). Do not mix them, and do not omit
+`REDHAT_OPERATORS=true` on any of the three targets.
+
+**Red Hat catalog (downstream release, e.g. RHOSO 18.0):**
+
 ```bash
 cd ~/install_yamls    # repo ROOT, not devsetup
-PV_NUM=100 make crc_storage    # 100 local-storage PVs for stateful services
-make input                     # secrets/ConfigMaps (admin pwd, SSH keys, TLS)
-make openstack                 # OLM install of openstack-operator (needs registry auth)
-make openstack_init            # OpenStack CR: deploys all service operators
-make openstack_deploy          # OpenStackControlPlane CR: deploys the services
-# if oc wait times out or make returns while conditions converge:
+PV_NUM=100 make crc_storage          # 100 local-storage PVs for stateful services
+make input                           # secrets/ConfigMaps (admin pwd, SSH keys, TLS)
+export REDHAT_OPERATORS=true         # source=redhat-operators, channel=stable-v1.0
+make openstack                       # OLM install of openstack-operator
+make openstack_init                  # OpenStack CR: deploys all service operators
+make openstack_deploy                # OpenStackControlPlane CR: deploys the services
+```
+
+**Quay index (upstream continuous `alpha`):**
+
+```bash
+cd ~/install_yamls
+PV_NUM=100 make crc_storage
+make input
+unset REDHAT_OPERATORS               # source=openstack-operator-index, channel=alpha
+make openstack
+make openstack_init
+make openstack_deploy
+```
+
+Export `REDHAT_OPERATORS` instead of passing it per command: `openstack_wait`
+(and therefore `openstack_init`) re-runs `make openstack` by itself when no
+Subscription exists, so a flag given only on the first command is not
+enough to keep the source consistent.
+
+Optionally pin the CSV so OLM cannot drift to a newer bundle. Both
+variables are read straight from the environment by `scripts/gen-olm.sh`;
+neither is declared in the Makefile, and the feature only exists on
+install_yamls branches after commit `f2a9e8ba` (Sep 2026) — present on
+`18-stable`, `main` and `18.0-fr7+`, absent on `18.0-fr1`. On an older
+clone it is silently ignored:
+
+```bash
+export STARTING_CSV=openstack-operator.v1.24.0   # must exist in the catalog
+export INSTALLPLAN_APPROVAL=Manual               # required, else auto-upgrades
+make openstack
+make openstack_approve_installplan APPROVE_CSV=openstack-operator.v1.24.0
+```
+
+Verify the source actually took effect — this single line is the ground
+truth, and it should print `source=redhat-operators channel=stable-v1.0`:
+
+```bash
+oc get sub -n openstack-operators openstack-operator \
+  -o jsonpath='source={.spec.source} channel={.spec.channel} csv={.status.installedCSV}{"\n"}'
+```
+
+If it prints `source=openstack-operator-index channel=alpha`, the flag was
+not applied — stop and fix it before continuing. The generated subscription
+is on disk and cheap to inspect:
+
+```bash
+cat ~/install_yamls/out/openstack-operators/openstack/op/subscription.yaml
+cat ~/install_yamls/out/openstack-operators/openstack/op/catalogsource.yaml
+```
+
+Note `catalogsource.yaml` always carries the quay index image even for a
+Red Hat install (`gen-olm.sh` writes it unconditionally). That CatalogSource
+is unused by the Subscription when `source=redhat-operators`, but it does
+spawn a pod pulling a large index — harmless, just wasted cycles.
+
+Also confirm the OpenStack version that came with the CSV:
+
+```bash
+oc get csv -n openstack-operators -o json | jq -r \
+  '.items[].spec.relatedImages[] | select(.name|test("neutron-server")) | .image'
+# registry.redhat.io/rhoso/…   → 18.0
+# quay.io/openstack-s2i-containers/… → upstream
+```
+
+Then wait for the control plane:
+
+```bash
 oc wait openstackcontrolplane openstack-galera-network-isolation -n openstack \
     --for condition=Ready --timeout=40m
 ```
 
 ### Step 7: EDPM dataplane deployment
+
+Two defects block *every* `REDHAT_OPERATORS=true` deployment and must be
+handled before the first `edpm_wait_deploy`. Both are covered in detail in
+"Dataplane prerequisites (redhat source)" below — read that section first;
+the commands here assume its patches are in place.
 
 ```bash
 # computes only:
@@ -369,11 +684,94 @@ DATAPLANE_TOTAL_NODES=<n> make edpm_nova_discover_hosts
 DATAPLANE_TOTAL_NETWORKER_NODES=<m> make edpm_deploy_networker_prep
 ```
 
+`DATAPLANE_TOTAL_NODES` defaults to **1**, and it is easy to deploy the
+whole stack and only notice the missing nodes at the end. It can be passed
+either way — as an environment prefix (`VAR=n make target`) or as a make
+argument (`make target VAR=n`); both reach the generator. Validate *before*
+deploying, on the kustomize-rendered output (**not** `dataplane.yaml`,
+which is the pre-kustomize upstream sample and always shows a single node):
+
+```bash
+oc kustomize out/openstack/dataplane/cr \
+  | grep -oE "edpm-compute-[0-9]+" | sort -u    # expect .0 .. .(n-1)
+```
+
+#### Dataplane prerequisites (redhat source)
+
+With `REDHAT_OPERATORS=true` the control plane pulls 110 images from
+`registry.redhat.io` using the cluster pull secret. The dataplane does
+**not** inherit that secret, and `18-stable` carries a second, unrelated
+bug that stops `nova_compute` from starting. Neither is handled by
+install_yamls; both need a manual patch of the rendered CR.
+
+**Prerequisite 1 — registry credentials (all EDPM nodes).**
+`edpm_podman` writes `/root/.config/containers/auth.json` with `{}` because
+`edpm_container_registry_login` defaults to `false` and
+`edpm_container_registry_logins` to `{}`. Symptom: the `download-cache`
+job hangs ~25 min then fails with
+`Failed to pull image registry.redhat.io/rhoso/...`. install_yamls has no
+variable that propagates the pull secret to the dataplane (grep
+`ansibleVarsFrom` / `redhat-registry` in `scripts/` returns nothing).
+
+```bash
+# The UHC username starts with '|' — extract via FILES, not shell
+# word-splitting, which silently drops it and yields an empty username.
+jq -r '.auths["registry.redhat.io"].auth' ~/pull-secret.txt | base64 -d > ~/.rh-auth.txt
+U=$(cut -d: -f1 ~/.rh-auth.txt); P=$(cut -d: -f2- ~/.rh-auth.txt)
+jq -nc --arg u "$U" --arg p "$P" \
+  '{("registry.redhat.io"): {($u): $p}}' > ~/.rh-logins.json
+oc create secret generic redhat-registry -n openstack \
+  --from-file edpm_container_registry_logins=~/.rh-logins.json
+```
+
+Then, in the NodeSet: append `secretRef: {name: redhat-registry}` to
+`spec.nodeTemplate.ansible.ansibleVarsFrom` and set
+`edpm_container_registry_login: true` in `ansibleVars`.
+`gen-edpm-kustomize.sh` truncates `kustomization.yaml` (`cat <<EOF >`),
+so the patch must be inserted **after** `edpm_deploy_prep` and applied
+from the rendered file. Editing the file before prep, or `oc patch`ing the
+live NodeSet, is silently undone by the next prep.
+
+**Prerequisite 2 — the `ceph` bind (computes only).**
+`18-stable`'s `edpm_nova` role hardcodes
+`/var/lib/openstack/config/ceph:/var/lib/kolla/config_files/src/ceph:ro`
+in `templates/container_defs/nova_compute.yaml.j2`, while
+`tasks/configure.yml` syncs `/var/lib/openstack/nova` with `delete: true`,
+deleting the `ceph` subdir the nested read-only bind needs. `nova_compute`
+is left `Created` and never starts:
+
+```
+crun: mkdir `/var/lib/kolla/config_files/src/ceph`: Read-only file system
+```
+
+`main` guards this volume with `{% if ceph_config_exists %}`; `18-stable`
+does not, and there is no ansible var to disable it. A one-shot `mkdir`
+is not enough — the sync re-deletes it on every role run, so the dir has
+to be kept alive for the duration of the nova stage:
+
+```bash
+# On the hypervisor, while the deployment runs. Computes only; networkers
+# do not run nova.
+for i in $(seq 1 40); do
+    for ip in 192.168.122.100 192.168.122.101 192.168.122.102; do
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -i ~/install_yamls/out/edpm/ansibleee-ssh-key-id_rsa \
+            root@$ip 'mkdir -p /var/lib/openstack/nova/ceph' 2>/dev/null
+    done
+    sleep 15
+done
+```
+
+If the deployment already failed at the nova stage, the recovery is the
+same: create the dirs, then re-apply the deployment. A container that is
+already `Up` is unaffected by the wipe, which is why the bug only shows on
+first start.
+
 ### Networkers as external gateways
 
-`edpm_deploy_networker_prep` renders a usable nodeSet only after two
+`edpm_deploy_networker_prep` renders a usable nodeSet only after several
 fixes, and `make edpm_deploy_networker` must be replaced by a manual
-apply. Both defects below were confirmed on install_yamls master
+apply. The defects below were confirmed on install_yamls master
 (`ae805b6f`, Dec 2026) with 3 networkers.
 
 **Defect 1 — `tlsEnabled: null`.** `edpm_deploy_networker_prep` never
@@ -820,6 +1218,14 @@ Teardown gotchas:
   `edpm_networker` (via `gen-ansibleee-ssh-key.sh`) — these fail with a bare
   `make: *** Error 127` rather than this message, because the missing `oc`
   call is inside a helper script.
+  `oc-env` itself is fine: it prepends the *directory* `~/.crc/bin/oc`, which
+  contains an `oc` symlink, so `command -v oc` resolves to
+  `~/.crc/bin/oc/oc`. Do not "fix" it by creating your own `~/bin/oc` wrapper
+  — that only masks the real problem, which is that a non-login shell
+  (`ssh host 'cmd'`, `bash -s`, a Makefile recipe) never evaluated it. Export
+  it explicitly at the top of any such script, and pass `KUBECONFIG` too, or
+  oc falls back to `~/.kube/config` and fails with
+  `the server has asked for the client to provide credentials`.
 - **catalog pods `ImagePullBackOff` in openshift-marketplace / `make openstack`
   stuck at `validate_marketplace`** — invalid `registry.redhat.io` credentials
   in the pull secret. Fix the file, then update the cluster secret and restart
@@ -828,11 +1234,65 @@ Teardown gotchas:
   oc set data secret/pull-secret -n openshift-config --from-file=.dockerconfigjson=$HOME/pull-secret.txt
   oc delete pod -n openshift-marketplace --all
   ```
+
+- **`make openstack` installed the wrong operator version** (e.g.
+  `openstack-operator.v19.0.0` when 18.0 was requested, or `v0.8.0` after
+  cloning an `18-stable` branch) — the operator source was not applied.
+  `REDHAT_OPERATORS` was unset, so `gen-olm.sh` fell back to
+  `channel=alpha` + `source=openstack-operator-index`. Cloning a release
+  branch alone does not change this. Diagnose and fix:
+  ```bash
+  # what was actually deployed
+  oc get sub -n openstack-operators openstack-operator \
+    -o jsonpath='source={.spec.source} channel={.spec.channel} csv={.status.installedCSV}{"\n"}'
+  # what the Makefile resolves to
+  cd ~/install_yamls && make -s -f /tmp/probe.mk probe REDHAT_OPERATORS=true
+  # re-apply with the source exported (not as a one-off flag)
+  export REDHAT_OPERATORS=true && make openstack && make openstack_init
+  ```
+  Never rely on install_yamls' `OPENSTACK_K8S_TAG` / `OPENSTACK_IMG` to
+  pick an operator version: those only set the CatalogSource image, which
+  the Subscription ignores when `source=redhat-operators`. The
+  `18-stable-latest` and `18.0-fr7-latest` quay index tags contain only
+  `v0.8.0` / `v0.7.0` bundles.
+
+- **`skopeo list-tags` fails with
+  `reading JSON file "/run/containers/<uid>/auth.json": permission denied`**
+  — not a registry problem. `/run/containers` is root-owned with mode `0700`,
+  so a non-root user cannot traverse it. Point skopeo at an auth file you own:
+  `REGISTRY_AUTH_FILE=$HOME/pull-secret.txt skopeo list-tags docker://...`
+  (or set `XDG_RUNTIME_DIR=/run/user/$(id -u)`).
+
+- **`STARTING_CSV` / `INSTALLPLAN_APPROVAL` appear to do nothing** — they are
+  not Makefile variables; `scripts/gen-olm.sh` reads them from the
+  environment, and the feature only exists after install_yamls commit
+  `f2a9e8ba` (Sep 2026). On older clones (e.g. `18.0-fr1`) they are silently
+  ignored. Confirm with
+  `grep -c STARTING_CSV ~/install_yamls/scripts/gen-olm.sh` (0 = absent).
 - **`make edpm_wait_deploy` times out after 30m** — normal with >= 3 nodes
   (full ansible run takes 35-45 min). The deployment continues in background;
   recover with:
   `oc wait openstackdataplanenodeset openstack-edpm-ipam -n openstack --for condition=Ready --timeout=40m`
   then run `make edpm_nova_discover_hosts`.
+- **`download-cache` job hangs ~25 min then fails with
+  `Failed to pull image registry.redhat.io/rhoso/...`** — the EDPM nodes have
+  no registry credentials. This affects every `REDHAT_OPERATORS=true`
+  deployment; full diagnosis and fix in
+  "Dataplane prerequisites (redhat source)" under Step 7. Confirm on a node:
+  `ssh root@192.168.122.100 'podman pull registry.redhat.io/rhoso/openstack-ovn-controller-rhel9:latest'`
+  → `unauthorized: Please login to the Red Hat Registry`.
+
+- **`nova_compute` container is `Created` but never starts; nova job fails
+  with "Service nova_compute has not started yet"** — upstream `18-stable`
+  bug in `edpm_nova`: the hardcoded `ceph` bind versus the
+  `synchronize delete: true` that removes the dir it needs. Full diagnosis
+  and workaround in "Dataplane prerequisites (redhat source)" under Step 7.
+  Quick check on a compute:
+  ```bash
+  ssh root@192.168.122.100 'podman inspect nova_compute --format "{{.State.Error}}"'
+  # crun: mkdir `/var/lib/kolla/config_files/src/ceph`: Read-only file system
+  ```
+
 - **`edpm_deploy_networker`: "path out/operator/dataplane-operator/config/services
   does not exist"** — install_yamls bug (dataplane-operator merged into
   openstack-operator). Symlink workaround in Step 7.
@@ -846,7 +1306,39 @@ Teardown gotchas:
 - **Networker nodeSet deploys with TLS off while the control plane has TLS
   on** — `edpm_deploy_networker_prep` never exports `EDPM_TLS_ENABLED`, so
   the rendered CR has `tlsEnabled: null`, which overrides the CRD default
-  of `true`. Set it explicitly.
+  of `true`. See "Networkers as external gateways".
+- **Networker bootstrap fails:
+  `[Errno 2] No such file or directory: b'/usr/sbin/vgimportdevices'`** —
+  the networker scenario's service list omits `redhat`, so LVM2 is never
+  installed. Use the compute service list minus the compute-only entries:
+  ```
+  repo-setup, redhat, bootstrap, download-cache, configure-network,
+  validate-network, install-os, configure-os, ssh-known-hosts, run-os,
+  reboot-os, install-certs, ovn
+  ```
+  Do **not** add `telemetry` to a networker: `ceilometer_agent_compute` is a
+  compute service and the job fails with `Failed containers:
+  ceilometer_agent_compute`. Likewise keep `libvirt` / `nova` off networkers
+  (so the `ceph` bind bug above is compute-only).
+- **Networker `configure-network` fails:
+  `'neutron_physical_bridge_name' is undefined`** — the networker NodeSet
+  needs *both* configmaps that the compute NodeSet consumes:
+  ```yaml
+  ansibleVarsFrom:
+  - configMapRef: {name: network-config-template-ipam}
+    prefix: edpm_
+  - configMapRef: {name: neutron-edpm-ipam}
+    prefix: neutron_
+  - secretRef: {name: redhat-registry}
+  ```
+  `network-config-template-ipam` alone is not enough.
+- **Networker NodeSet rejected: only `spec.networks[0]` may carry
+  `fixedIP`** — copying the scenario's node template and stamping every
+  network with the ctlplane address fails with
+  `address not in IP address prefix (CIDR) 172.17.0.0/24`. Only the
+  `ctlplane` entry carries a `fixedIP`; `internalapi`, `storage` and
+  `tenant` keep just `name` + `subnetName` and are addressed via the IPAM
+  IPSet.
 - **`oc exec deploy/openstackclient ...` → "deployments.apps
   \"openstackclient\" not found"** — `openstackclient` is a pod. Use
   `oc rsh -n openstack openstackclient <cmd>`.
@@ -913,5 +1405,7 @@ Teardown gotchas:
   8 vCPU / 24 GB / 75 GB. Wall clock: CRC ~25 min (6.2 GB bundle +
   boot), control plane ~50 min, computes ~30 min, networkers ~30 min,
   and ~35 min more because adding the networkers re-runs the compute
-  nodeSet. Budget ~2.5 h end to end.
+  nodeSet. Budget ~2.5 h end to end. That run used the default source
+  (quay `alpha`) and therefore landed on openstack-operator 19.0.0; a
+  Red Hat install yields `v1.24.0` / 18.0.x instead.
 
