@@ -22,7 +22,10 @@ Determine what the user needs, then read **only** the matching subskill:
   `oc login`, inspect pods/operators/OSCP status, patch the OSCP CR) →
   Read [rhoso-access/SKILL.md](rhoso-access/SKILL.md)
 - **Test local code changes live in a service pod** (NFS share, PV/PVC,
-  extraMounts) →
+  extraMounts) → ask the user first for the code location: either an
+  existing absolute path on the NFS server or a git repository URL to
+  clone (default clone directory: the account's home, e.g. `/home/zuul`
+  or `/home/ospng`); then
   Read [rhoso-code/SKILL.md](rhoso-code/SKILL.md)
 - **Retrieve the image a pod is running or change a service container
   image** (pod images, `containerImage`, image rollout) →

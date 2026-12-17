@@ -20,22 +20,90 @@ Based on the [upstream dev-docs guide](https://github.com/openstack-k8s-operator
   sibling directory of this skill) to access the RHOSO controller and
   log into OpenShift (`oc login`).
 - The code directory to mount must exist on the controller (or on a
-  host reachable via NFS from all OCP nodes).
+  host reachable via NFS from all OCP nodes), either already checked
+  out or cloned in [Step 1](#step-1-get-the-code-onto-the-nfs-server).
 
 ## Variables
 
-Collect these from the user before proceeding:
+Collect these from the user before proceeding. The code location —
+`CODE_PATH` for an existing checkout, or `REPO_URL` (+ `CODE_DIR`) for a
+clone — is **mandatory** and is obtained by asking in
+[Step 1](#step-1-get-the-code-onto-the-nfs-server); never guess it.
 
 | Variable | Example | Description |
 |----------|---------|-------------|
 | `SERVICE` | `neutron` | OpenStack service name |
-| `CODE_PATH` | `/home/zuul/neutron/neutron` | Path to the code directory on the NFS server |
+| `CODE_PATH` | `/home/zuul/neutron/neutron` | Path to the code directory on the NFS server (existing checkout or clone target) |
+| `REPO_URL` | `https://opendev.org/openstack/neutron` | Git repository to clone when no checkout exists (asked for, never guessed) |
+| `REPO_REF` | `master`, `stable/2024.2`, or a Gerrit ref | Branch, tag or commit to check out; defaults to the remote default branch |
+| `CODE_DIR` | `/home/zuul` | Directory on the NFS server where the repository is cloned; defaults to the account's home, e.g. `/home/zuul` or `/home/ospng` |
+| `REPO_SUBDIR` | `neutron` (empty for flat trees) | Subdirectory of the clone that is mounted into the pod; empty means the repository root |
 | `NFS_SERVER` | `192.168.122.1` | IP of the NFS server (reachable from all OCP nodes) |
 | `NFS_SUBNET` | `192.168.122.0/24` | Subnet allowed to access the NFS share |
 | `MOUNT_PATH` | `/usr/lib/python3.9/site-packages/neutron` | Target path inside the pod |
 | `OSCP_NAME` | (from `oc get openstackcontrolplane -n openstack`) | Name of the OSCP CR |
 
-## Step 1: Create Local NFS Storage
+## Step 1: Get the Code onto the NFS Server
+
+**This step is mandatory.** Never assume, guess or reuse a code
+location. Ask the user, before running any other command, which of the
+two following options to use:
+
+1. **An existing local checkout** — the user provides its absolute path
+   on the NFS server (the `zuul` account on the controller is the usual
+   place, e.g. `/home/zuul/neutron`).
+2. **A git repository to download** — the user provides the repository
+   URL (for example `https://opendev.org/openstack/neutron`), plus
+   optionally the branch, tag or Gerrit ref to check out and the
+   directory to clone into. When the directory is not given, clone into
+   the home directory of the account used on the NFS server — ask which
+   one it is, typically `/home/zuul` or `/home/ospng`.
+
+Do not proceed to [Step 2](#step-2-create-local-nfs-storage) until the
+user has answered; the answer to this question defines `CODE_PATH`.
+
+### Option A: Existing checkout
+
+Just validate that the path exists and is readable on the NFS server:
+
+```bash
+ls -ld "${CODE_PATH}"
+```
+
+### Option B: Clone the repository
+
+On the **NFS server**, derive the directory name from the repository
+URL, clone it and check out the requested ref:
+
+```bash
+export CODE_DIR="${CODE_DIR:-$HOME}"   # e.g. /home/zuul or /home/ospng
+export REPO_NAME="${REPO_NAME:-$(basename "${REPO_URL}" .git)}"
+
+git clone "${REPO_URL}" "${CODE_DIR}/${REPO_NAME}"
+
+# Only when a branch, tag or Gerrit ref was requested; otherwise the
+# clone already sits on the repository's default branch.
+if [ -n "${REPO_REF}" ]; then
+    git -C "${CODE_DIR}/${REPO_NAME}" fetch origin "${REPO_REF}"
+    git -C "${CODE_DIR}/${REPO_NAME}" checkout "${REPO_REF}"
+fi
+
+CODE_PATH="${CODE_DIR}/${REPO_NAME}/${REPO_SUBDIR}"
+```
+
+`REPO_SUBDIR` is the part of the repository that is mounted into the
+pod: for neutron it is `neutron` (so that `CODE_PATH` ends up being
+`<repo>/neutron`, matching `MOUNT_PATH` below), while projects that
+ship a flat, single-package tree use an empty value.
+
+Before exporting the share, confirm `CODE_PATH` is what the pod really
+needs, for example that the service's package directory is there:
+
+```bash
+ls -ld "${CODE_PATH}"
+```
+
+## Step 2: Create Local NFS Storage
 
 On the **NFS server** (typically the controller), export the code directory:
 
@@ -44,7 +112,7 @@ echo "${CODE_PATH} ${NFS_SUBNET}(rw,sync,no_root_squash)" >> /etc/exports
 exportfs -r
 ```
 
-## Step 2: Enable NFS and Firewall Services
+## Step 3: Enable NFS and Firewall Services
 
 ```bash
 systemctl start nfs-server
@@ -66,7 +134,7 @@ Verify the export is visible:
 showmount -e ${NFS_SERVER}
 ```
 
-## Step 3: Create PV and PVC
+## Step 4: Create PV and PVC
 
 On the **controller** (logged into OCP), create the PersistentVolume and
 PersistentVolumeClaim:
@@ -113,7 +181,7 @@ oc get pv ${SERVICE}-code
 oc get pvc ${SERVICE}-code-dev -n openstack
 ```
 
-## Step 4: Add ExtraMount to the OSCP CR
+## Step 5: Add ExtraMount to the OSCP CR
 
 Patch the OpenStackControlPlane to mount the code into the service pod:
 
@@ -137,7 +205,7 @@ spec:
 '
 ```
 
-## Step 5: Verify the Pod
+## Step 6: Verify the Pod
 
 Wait for the pod to be recreated and check the mount:
 
@@ -161,8 +229,12 @@ oc exec $(oc get pods -n openstack -l service=${SERVICE} -o name | head -1) -n o
 
 ```
 Task Progress:
+- [ ] Ask the user: existing code path, or git repository URL to clone
+      (default clone dir: the account's home, e.g. /home/zuul or
+      /home/ospng)
 - [ ] Access RHOSO controller and oc login (rhoso-access subskill)
 - [ ] Collect variables (SERVICE, CODE_PATH, NFS_SERVER, etc.)
+- [ ] Validate the checkout or clone the repository at the requested ref
 - [ ] Export NFS share and reload exports
 - [ ] Start nfs-server and firewalld; add nft rule if needed
 - [ ] Create PV and PVC; verify they are bound
@@ -200,3 +272,6 @@ exportfs -r
 - **Code changes not visible**: NFS caches aggressively; try
   `mount -o remount` inside the pod or restart the pod with
   `oc delete pod <pod> -n openstack`.
+- **`CODE_PATH` missing after clone**: `REPO_SUBDIR` was set wrong — check
+  the repository layout (`ls "${CODE_DIR}/${REPO_NAME}"`) and point
+  `CODE_PATH` at the directory that must replace the installed package.
